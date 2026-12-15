@@ -14,7 +14,7 @@ This repository holds the firmware source only. It does not include U-Boot.
 
 ## V1 or V2?
 
-V1 and V2 use different switch chips, so **their firmware is not interchangeable**. Check the label on the bottom: model **RA80** is V1, **RA80V2** is V2.
+V1 and V2 use different switch chips, so **their firmware is not interchangeable**. Check the system version in the stock web admin: model **RA80** is V1, **RA80V2** is V2.
 
 | | V1 (RA80) | V2 (RA80V2) |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ V1 and V2 use different switch chips, so **their firmware is not interchangeable
 | Switch | Qualcomm QCA8337 | Motorcomm YT9215S |
 | Wireless | IPQ5018 2.4 GHz + QCN6122 5 GHz (ath11k) | same |
 | Ports | WAN + LAN1-3, all gigabit | same |
-| LEDs | system / network, blue and yellow each | system / network, blue and orange each |
+| LEDs | system / network, white and yellow each | system / network, white and orange each |
 | Image names | `*-xiaomi_ax3000-v1-*` | `*-xiaomi_ax3000-v2-*` |
 
 ## Changes
