@@ -1,3 +1,5 @@
+![Yongwrt for Xiaomi AX3000 V1 / V2](https://www.getpicion.com/wp-content/uploads/2026/12/image-9.png)
+
 # Yongwrt for Xiaomi AX3000 V1 / V2
 
 [简体中文](README.md) | [繁體中文](README.zh-TW.md) | **English**
@@ -7,6 +9,8 @@ Yongwrt firmware source for the Xiaomi AX3000 (RA80 / RA80V2, IPQ5018), based on
 This repository holds the firmware source only. It does not include U-Boot.
 
 **Firmware downloads: <https://github.com/yongnetwork/yongwrt-xiaomi_ax3000v1v2/releases/latest>**
+
+**Flashing guide: <https://www.getpicion.com/archives/3856>**
 
 ## V1 or V2?
 

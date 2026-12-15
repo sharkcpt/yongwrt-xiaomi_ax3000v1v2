@@ -1,3 +1,5 @@
+![Yongwrt for Xiaomi AX3000 V1 / V2](https://www.getpicion.com/wp-content/uploads/2026/12/image-9.png)
+
 # Yongwrt for Xiaomi AX3000 V1 / V2
 
 [简体中文](README.md) | **繁體中文** | [English](README.en.md)
@@ -7,6 +9,8 @@
 本倉庫只有韌體原始碼，不含 U-Boot。
 
 **韌體下載:<https://github.com/yongnetwork/yongwrt-xiaomi_ax3000v1v2/releases/latest>**
+
+**刷機教學:<https://www.getpicion.com/archives/3856>**
 
 ## 先分清 V1 和 V2
 
