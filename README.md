@@ -95,7 +95,7 @@ make -j$(nproc) IGNORE_ERRORS=m
 ## 默认设置
 
 - 管理地址 `192.168.1.1`,用户 `root`,无密码
-- 主机名 `Yongwrt`
+- 主机名 `AX3000v1`
 - Wi-Fi 默认没有密码，刷完请先设置
 
 ## 许可
