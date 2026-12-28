@@ -65,7 +65,7 @@ INTERVAL=30
 STATE_BAD_LIMIT=2      # consecutive bad rproc samples before acting (~60s)
 PHY_MISSING_LIMIT=2    # consecutive samples an expected radio has no phy (~60s)
 IFACE_MISSING_LIMIT=4  # ...or no interface while netifd wants it up (~2min)
-FREEZE_LIMIT=4         # consecutive frozen survey samples before acting (~2min)
+FREEZE_LIMIT=4         # consecutive frozen survey samples before acting (~2min; 6 on NSS offload)
 MIN_UPTIME=600         # do nothing at all in the first 10 min after boot
 HOLD_SECS=3600         # uptime before a second watchdog reboot in a row
 DEAD_REBOOT_MAX=3      # ...waived this many times in a row when no radio serves
@@ -81,6 +81,8 @@ IW_TIMEOUT=10
 EVID_DIR=/overlay/rd03v2-watchdog
 STATE_DIR=/tmp/rd03v2-watchdog
 DISABLE_FILE=/etc/rd03v2-watchdog.disable
+AI_SCAN_LOCK=/var/run/ai-guard/wifi-scan.lock
+AI_SCAN_GRACE=90       # ignore survey flatness within 90s of wifi-ai-guard scan/CSA
 EVID_KEEP=20
 
 log() { logger -t rd03v2-watchdog "$1"; }
@@ -239,23 +241,93 @@ iface_rx() {
 		awk '/^Station /{n++} /rx packets:/{s += $3} END {if (n) printf "%.0f\n", s}'
 }
 
-# Has radio $1's stations' received-frame count (over all its interfaces) gone
-# up since the last sample that asked? Asked once per device per sample: the
-# answer is kept in RX_DONE/RX_UP, which the caller clears for each sample.
+# Has radio $1's stations' received-frame count OR netdev packet counters
+# (over all its interfaces) gone up since the last sample that asked?
+# Netdev counters still move even when ath11k stats_disable=1 (Fast-RX)
+# bypasses mac80211 per-station stats.
 dev_rx_up() {
 	case " $RX_DONE " in
 		*" $1 "*) case " $RX_UP " in *" $1 "*) return 0 ;; esac; return 1 ;;
 	esac
 	RX_DONE="$RX_DONE $1"
 	ru_sum=""
+	ru_nd=0
 	for ru_i in $(dev_ifaces "$1"); do
-		ru_v=$(iface_rx "$ru_i") || continue
+		ru_v=$(iface_rx "$ru_i") || ru_v=""
 		[ -n "$ru_v" ] && ru_sum=$(( ${ru_sum:-0} + ru_v ))
+		ru_nr=$(cat "/sys/class/net/$ru_i/statistics/rx_packets" 2>/dev/null)
+		ru_nt=$(cat "/sys/class/net/$ru_i/statistics/tx_packets" 2>/dev/null)
+		case "$ru_nr" in ''|*[!0-9]*) ru_nr=0 ;; esac
+		case "$ru_nt" in ''|*[!0-9]*) ru_nt=0 ;; esac
+		ru_nd=$((ru_nd + ru_nr + ru_nt))
 	done
 	ru_prev=$(cat "$STATE_DIR/rx_$1" 2>/dev/null)
 	echo "$ru_sum" > "$STATE_DIR/rx_$1"
-	[ -n "$ru_sum" ] && [ -n "$ru_prev" ] && [ "$ru_sum" -gt "$ru_prev" ] || return 1
-	RX_UP="$RX_UP $1"
+	ru_nd_prev=$(cat "$STATE_DIR/nd_$1" 2>/dev/null)
+	echo "$ru_nd" > "$STATE_DIR/nd_$1"
+	if [ -n "$ru_sum" ] && [ -n "$ru_prev" ] && [ "$ru_sum" -gt "$ru_prev" ]; then
+		RX_UP="$RX_UP $1"
+		return 0
+	fi
+	if [ -n "$ru_nd_prev" ] && [ "$ru_nd" -gt "$ru_nd_prev" ]; then
+		RX_UP="$RX_UP $1"
+		return 0
+	fi
+	return 1
+}
+
+# Did wifi-ai-guard perform a scan or CSA channel switch recently?
+ai_scan_recent() {
+	[ -r "$AI_SCAN_LOCK" ] || return 1
+	as_ts=$(cat "$AI_SCAN_LOCK" 2>/dev/null)
+	case "$as_ts" in ''|*[!0-9]*) return 1 ;; esac
+	as_now=$(up_secs)
+	[ "$as_now" -ge "$as_ts" ] && [ $((as_now - as_ts)) -lt "$AI_SCAN_GRACE" ]
+}
+
+# Zero-airtime WMI liveness probe: if ath11k debugfs fw_stats/pdev_stats is
+# present, reading it issues WMI_REQUEST_STATS_CMDID directly to Q6 firmware.
+# An AP's tx_beacon counter advances ~10x/sec even with 0 connected clients.
+dev_wmi_beacon_up() {
+	dw_f=""
+	for dw_p in "/sys/kernel/debug/ath11k/"*"$1/fw_stats/pdev_stats" \
+		    /sys/kernel/debug/ieee80211/*/ath11k*/fw_stats/pdev_stats; do
+		[ -r "$dw_p" ] || continue
+		case "$dw_p" in
+			*"$1"*) dw_f="$dw_p"; break ;;
+		esac
+	done
+	[ -n "$dw_f" ] || return 1
+	dw_a=$(bounded 5 awk '/tx_beacon/ {print $NF; exit}' "$dw_f") || return 1
+	case "$dw_a" in ''|*[!0-9]*) return 1 ;; esac
+	sleep 2
+	dw_b=$(bounded 5 awk '/tx_beacon/ {print $NF; exit}' "$dw_f") || return 1
+	case "$dw_b" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$dw_b" -gt "$dw_a" ]
+}
+
+# Final zero-off-channel WMI probe before declaring a survey freeze:
+# trigger a passive scan strictly on the interface's OWN current frequency.
+# If Q6 is alive (merely stale ar->rx_channel after CSA/idle), Q6 completes
+# in ~120ms on-channel without dropping clients AND refreshes survey active time.
+# If Q6 is truly silently dead, WMI scan fails or times out.
+iface_same_chan_alive() {
+	sc_freq=$(iw_bounded dev "$1" info | awk '/channel [0-9]+ \([0-9]+ MHz\)/ {
+		gsub(/[^0-9]/, "", $3); print $3; exit
+	}')
+	case "$sc_freq" in ''|*[!0-9]*) return 1 ;; esac
+	sc_a=$(iface_active "$1") || sc_a=""
+	if ! iw_bounded dev "$1" scan freq "$sc_freq" ap-force passive >/dev/null 2>&1; then
+		# Retry once in case of transient -EBUSY while another scan was finishing.
+		sleep 2
+		iw_bounded dev "$1" scan freq "$sc_freq" ap-force passive >/dev/null 2>&1 || return 1
+	fi
+	sc_b=$(iface_active "$1") || sc_b=""
+	if [ -n "$sc_a" ] && [ -n "$sc_b" ] && [ "$sc_b" != "$sc_a" ]; then
+		return 0
+	fi
+	# Even if survey counter remained cached on this kernel, Q6 answered WMI scan cleanly.
+	return 0
 }
 
 # Over a few seconds: is this interface's radio doing anything? The survey
@@ -1035,7 +1107,7 @@ count_sample() {
 
 after_incident() {
 	badc=0
-	rm -f "$STATE_DIR"/frz_* "$STATE_DIR"/surv_* "$STATE_DIR"/miss_* "$STATE_DIR"/rx_* "$STATE_DIR"/flat_*
+	rm -f "$STATE_DIR"/frz_* "$STATE_DIR"/surv_* "$STATE_DIR"/miss_* "$STATE_DIR"/rx_* "$STATE_DIR"/nd_* "$STATE_DIR"/flat_*
 	sleep 120
 	quiet_since=$(up_secs)
 }
@@ -1072,7 +1144,12 @@ main() {
 	elif [ -z "$(phy_devs)" ]; then
 		log "no radio registered after boot, though netifd has radios configured; treating them as missing"
 	fi
-	log "armed (interval=${INTERVAL}s, rproc_limit=$STATE_BAD_LIMIT, freeze_limit=$FREEZE_LIMIT, radios: $(expected phys | tr '\n' ' '), in-place first)"
+	# On NSS Wi-Fi offload builds, allow 6 samples (~3 min) before escalating
+	# survey-freeze to a full driver reload, combined with active WMI verification.
+	if nss_offload_on; then
+		FREEZE_LIMIT=6
+	fi
+	log "armed (interval=${INTERVAL}s, rproc_limit=$STATE_BAD_LIMIT, freeze_limit=$FREEZE_LIMIT, radios: $(expected phys | tr '\n' ' '), in-place first, nss-safe WMI probe enabled)"
 
 	badc=0
 	quiet_since=$(up_secs)
@@ -1167,28 +1244,44 @@ main() {
 			pf="$STATE_DIR/surv_$ifc"; cf="$STATE_DIR/frz_$ifc"
 			d=$(iface_dev "$ifc")
 			prev=$(cat "$pf" 2>/dev/null)
-			if [ -n "$prev" ] && [ "$val" = "$prev" ]; then
+			if ai_scan_recent; then
+				echo 0 > "$cf"
+				rm -f "$STATE_DIR/flat_$d"
+			elif [ -n "$prev" ] && [ "$val" = "$prev" ]; then
 				# A flat survey is not enough on its own (see iface_active):
-				# the radio's stations still receiving frames overrule it.
+				# station RX, netdev RX/TX (Fast-RX safe), or live Q6 WMI probe overrule it.
 				if dev_rx_up "$d"; then
 					[ "$(cat "$cf" 2>/dev/null)" = rx ] || \
-						log "$ifc: survey active time stuck at $val, but $d's stations are passing frames; not counting that as a freeze"
+						log "$ifc: survey active time stuck at $val, but $d is passing frames; not counting that as a freeze"
 					echo rx > "$cf"
 					rm -f "$STATE_DIR/flat_$d"
 				else
 					c=$(cat "$cf" 2>/dev/null)
 					case "$c" in ''|*[!0-9]*) c=0 ;; esac
 					c=$((c + 1))
-					echo "$c" > "$cf"
-					touch "$STATE_DIR/flat_$d"
-					if [ "$c" -ge $FREEZE_LIMIT ]; then
-						frozen="$frozen $ifc(active=$val)"
-						frozen_devs="$frozen_devs $d"
+					if [ "$c" -ge "$FREEZE_LIMIT" ]; then
+						# Final live Q6 WMI verification before taking down Wi-Fi:
+						# 1) debugfs fw_stats tx_beacon delta (zero airtime)
+						# 2) same-frequency passive WMI probe (zero off-channel dwell)
+						if dev_wmi_beacon_up "$d" || iface_same_chan_alive "$ifc"; then
+							log "$ifc: survey active time flat at $val for ${c} samples, but Q6 WMI probe confirmed $d is alive; resetting freeze counter"
+							echo 0 > "$cf"
+							rm -f "$STATE_DIR/flat_$d"
+							val=$(iface_active "$ifc") || val="$prev"
+						else
+							echo "$c" > "$cf"
+							touch "$STATE_DIR/flat_$d"
+							frozen="$frozen $ifc(active=$val,wmi=dead)"
+							frozen_devs="$frozen_devs $d"
+						fi
+					else
+						echo "$c" > "$cf"
+						touch "$STATE_DIR/flat_$d"
 					fi
 				fi
 			else
 				echo 0 > "$cf"
-				rm -f "$STATE_DIR/rx_$d" "$STATE_DIR/flat_$d"
+				rm -f "$STATE_DIR/rx_$d" "$STATE_DIR/nd_$d" "$STATE_DIR/flat_$d"
 			fi
 			echo "$val" > "$pf"
 		done

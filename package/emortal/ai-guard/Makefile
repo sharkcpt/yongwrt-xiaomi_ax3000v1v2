@@ -5,7 +5,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ai-guard
-PKG_VERSION:=2.0
+PKG_VERSION:=3.0
 PKG_RELEASE:=1
 
 include $(INCLUDE_DIR)/package.mk
@@ -39,6 +39,9 @@ define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -Wall -Wextra -Werror \
 		$(PKG_BUILD_DIR)/wifi_ai_guard.c \
 		-o $(PKG_BUILD_DIR)/wifi-ai-guard -lm
+	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -Wall -Wextra -Werror \
+		$(PKG_BUILD_DIR)/ap_coopd.c \
+		-o $(PKG_BUILD_DIR)/ap-coopd -lm
 endef
 
 define Package/ai-guard/conffiles
@@ -51,6 +54,7 @@ define Package/ai-guard/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ml-qosd $(1)/usr/sbin/ml-qosd
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ping-guard $(1)/usr/sbin/ping-guard
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wifi-ai-guard $(1)/usr/sbin/wifi-ai-guard
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ap-coopd $(1)/usr/sbin/ap-coopd
 
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/ai_guard.config $(1)/etc/config/ai_guard

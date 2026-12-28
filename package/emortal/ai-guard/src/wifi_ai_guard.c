@@ -14,17 +14,32 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/timex.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "ai_guard_bus.h"
+
+#define BOOT_GRACE_SEC     120  /* Wait 120s after boot so clients finish reconnecting before any off-channel scan */
+#define NTP_WAIT_MAX_SEC   180  /* Wait up to 180s after boot for NTP time sync before first auto scan */
+#define PRIOR_STRENGTH     6.0  /* Tighter initial Beta(6,6) prior to prevent cold-start random jitter */
+#define SCAN_LOCK_PATH     "/var/run/ai-guard/wifi-scan.lock"
+#define SCAN_TRAFFIC_GUARD_MBPS 3.0 /* Defer off-channel scan whenever radio carries >= 3 Mbps live traffic */
+#define SCAN_REFRESH_MONITOR_SEC 1800 /* 30 min background targeted scan cadence in recommend mode */
+#define SCAN_REFRESH_AUTO_SEC     900 /* 15 min background targeted scan cadence in auto-switch mode */
+
 #define NUM_CONTEXTS    4   /* 0:LateNight 1:Morning 2:Afternoon 3:EveningPeak */
-#define CH24_COUNT      11  /* Channels 1..11 */
-/* Strictly US Legal Non-DFS 5 GHz Channels (UNII-1 + UNII-3/4 160 MHz block) */
-#define CH5_COUNT       12
+#define CH24_COUNT      13  /* Channels 1..13 (hardware regdom filtered) */
+#define CH5_COUNT       28  /* All 28 5 GHz channels (filtered by strategy mode + hw regdom) */
+#define MAX_CANDS       28
 #define MAX_NEIGHBORS   128
 
-static const int k_ch24[CH24_COUNT] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
-static const int k_ch5[CH5_COUNT]   = { 36, 40, 44, 48, 149, 153, 157, 161, 165, 169, 173, 177 };
+static const int k_ch24[CH24_COUNT] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+static const int k_ch5[CH5_COUNT]   = {
+	36, 40, 44, 48, 52, 56, 60, 64,
+	100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+	149, 153, 157, 161, 165, 169, 173, 177
+};
 
 /* IEEE 802.11 2.4 GHz spectral mask overlap for |delta_ch| = 0..4 */
 static const double k_overlap24[5] = { 1.00, 0.78, 0.55, 0.33, 0.11 };
@@ -56,16 +71,18 @@ struct radio_state {
 
 	int cand_count;
 	const int *cands;
-	double overlap_score[16];     /* Lower = cleaner */
-	double prior_quality[16];     /* exp(-lambda * overlap) in (0,1] */
-	double ts_mean[16];           /* Posterior mean in [0,1] */
-	double combined_score[16];    /* Final decision score */
-	struct beta_arm bandit[NUM_CONTEXTS][16];
+	double overlap_score[MAX_CANDS];     /* Lower = cleaner */
+	double prior_quality[MAX_CANDS];     /* exp(-lambda * overlap) in (0,1] */
+	double ts_mean[MAX_CANDS];           /* Posterior mean in [0,1] */
+	double combined_score[MAX_CANDS];    /* Final decision score */
+	struct beta_arm bandit[NUM_CONTEXTS][MAX_CANDS];
 
 	int best_ch;
 	double best_score;
 	double cur_score;
 	time_t last_switch_ts;
+	time_t last_active_scan_ts;
+	char scan_mode[48];
 	char last_action[96];
 };
 
@@ -78,14 +95,100 @@ static struct radio_state g_r5;
 
 /* Tunables */
 static char g_status_path[256] = "/var/run/ai-guard/wifi-ai-guard.json";
-static char g_state_path[256]  = "/etc/ai-guard/wifi_bandit_state.dat";
+static char g_state_path[256]  = "/etc/ai-guard/wifi_bandit_state_v3.dat";
 static int g_eval_interval = 300;       /* 5 minutes */
 static int g_switch_cooldown = 3600;    /* 1 hour */
 static double g_min_gain = 0.18;        /* Require >=18% gain to switch */
 static bool g_auto_switch = false;      /* Safe default: recommend unless enabled */
 static int g_band_mode = 3;             /* 1=2.4G, 2=5G, 3=both */
+static double g_traffic_guard_mbps = 15.0; /* Defer auto-switch when active radio load > 15 Mbps */
+static bool g_game_guard = true;        /* Hard-forbid auto-switch when ml-qosd reports active realtime flows */
+static bool g_iot_night_only = true;    /* Restrict 2.4G auto-switch to 03:00-05:00 unless emergency */
+static char g_mode_2g[32] = "smart_11"; /* smart_11 | smart_13 | classic_1611 | eu_15913 */
+static char g_mode_5g[32] = "unii4_zero_dfs"; /* unii4_zero_dfs | cn_compat_160 | dual_160_mobile | dual_160_no_unii2c | ultra_compat | full_28_unlock */
+static bool g_hw_avail_2g[CH24_COUNT];
+static bool g_hw_avail_5g[CH5_COUNT];
+static bool g_hw_avail_loaded = false;
 static char g_reg_country[8] = "US";
+static bool g_has_unii4 = false;
+static bool g_ntp_synced = false;
+static bool g_game_locked_now = false;
+static bool g_iot_locked_2g_now = false;
+static uint32_t g_bus_rt_flows = 0;
+static struct ai_guard_bus *g_bus = NULL;
 static time_t g_last_persist_ts = 0;
+
+static uint32_t read_bus_rt_flows(void)
+{
+	if (!g_bus)
+		return 0;
+	uint64_t now = ai_bus_now_ms();
+	uint64_t hb = atomic_load(&g_bus->ml_qosd_hb_ms);
+	if (hb == 0 || now < hb || (now - hb) > 5000ULL)
+		return 0;
+	return atomic_load(&g_bus->active_rt_flows);
+}
+
+static bool read_bus_coop_penalty(bool is_5g, int cand_idx, double *out_pen)
+{
+	*out_pen = 0.0;
+	if (!g_bus)
+		return false;
+	uint64_t now = ai_bus_now_ms();
+	uint64_t hb = atomic_load(&g_bus->ap_coop_hb_ms);
+	if (hb == 0 || now < hb || (now - hb) > 120000ULL)
+		return false;
+	if (atomic_load(&g_bus->ap_peer_count) == 0)
+		return false;
+	uint32_t raw = is_5g ?
+		(cand_idx < CH5_COUNT ? atomic_load(&g_bus->coop_pen_5g_x1000[cand_idx]) : 0) :
+		(cand_idx < CH24_COUNT ? atomic_load(&g_bus->coop_pen_2g_x1000[cand_idx]) : 0);
+	*out_pen = (double)raw / 1000.0;
+	return true;
+}
+
+static bool is_2g_iot_daytime_locked(const struct radio_state *r)
+{
+	if (!g_iot_night_only || r->is_5g)
+		return false;
+	/* Emergency override if 2.4G is severely unusable */
+	if (r->busy_pct >= 85.0 && r->retry_pct >= 15.0)
+		return false;
+	if (!g_ntp_synced)
+		return true;
+	time_t now = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	/* Only allow routine 2.4G auto-switch during 03:00-04:59 maintenance window */
+	return !(tm_now.tm_hour >= 3 && tm_now.tm_hour < 5);
+}
+
+static double get_uptime_sec(void)
+{
+	FILE *fp = fopen("/proc/uptime", "r");
+	if (!fp)
+		return 999.0;
+	double up = 999.0;
+	if (fscanf(fp, "%lf", &up) != 1)
+		up = 999.0;
+	fclose(fp);
+	return up;
+}
+
+static bool check_ntp_synced(void)
+{
+	struct timex tx;
+	memset(&tx, 0, sizeof(tx));
+	int st = adjtimex(&tx);
+	if (st >= 0 && !(tx.status & STA_UNSYNC))
+		return true;
+
+	/* Fallback: if wall clock advanced well past firmware build timestamp */
+	struct stat sb;
+	if (stat("/etc/os-release", &sb) == 0 && time(NULL) > sb.st_mtime + 86400)
+		return true;
+	return false;
+}
 
 static void detect_reg_country(void)
 {
@@ -111,18 +214,175 @@ static void detect_reg_country(void)
 	}
 }
 
+static bool detect_unii4_support(const char *iface)
+{
+	(void)iface;
+	for (int i = 0; i < CH24_COUNT; i++)
+		g_hw_avail_2g[i] = (k_ch24[i] <= 11);
+	for (int i = 0; i < CH5_COUNT; i++)
+		g_hw_avail_5g[i] = (k_ch5[i] <= 165);
+	g_hw_avail_loaded = false;
+
+	FILE *fp = popen("iw list 2>/dev/null", "r");
+	if (!fp)
+		return (strcmp(g_reg_country, "US") == 0);
+
+	char line[256];
+	bool parsed_any = false;
+	bool tmp2[CH24_COUNT] = { false };
+	bool tmp5[CH5_COUNT] = { false };
+
+	while (fgets(line, sizeof(line), fp)) {
+		double mhz = 0.0;
+		int ch = 0;
+		if (sscanf(line, " * %lf MHz [%d]", &mhz, &ch) == 2) {
+			parsed_any = true;
+			bool usable = (!strstr(line, "(disabled)") && !strstr(line, "(no IR)"));
+			if (mhz < 3000.0) {
+				for (int i = 0; i < CH24_COUNT; i++) {
+					if (k_ch24[i] == ch)
+						tmp2[i] = usable;
+				}
+			} else if (mhz >= 5000.0 && mhz < 5925.0) {
+				for (int i = 0; i < CH5_COUNT; i++) {
+					if (k_ch5[i] == ch)
+						tmp5[i] = usable;
+				}
+			}
+		}
+	}
+	pclose(fp);
+
+	if (parsed_any) {
+		memcpy(g_hw_avail_2g, tmp2, sizeof(tmp2));
+		memcpy(g_hw_avail_5g, tmp5, sizeof(tmp5));
+		g_hw_avail_loaded = true;
+	}
+	return g_hw_avail_5g[CH5_COUNT - 1]; /* ch 177 */
+}
+
+static double measure_iface_mbps(const char *iface)
+{
+	char p1[128], p2[128];
+	snprintf(p1, sizeof(p1), "/sys/class/net/%s/statistics/rx_bytes", iface);
+	snprintf(p2, sizeof(p2), "/sys/class/net/%s/statistics/tx_bytes", iface);
+	unsigned long long r1 = 0, t1 = 0, r2 = 0, t2 = 0;
+	FILE *f1 = fopen(p1, "r"), *f2 = fopen(p2, "r");
+	if (!f1 || !f2) {
+		if (f1) fclose(f1);
+		if (f2) fclose(f2);
+		return 0.0;
+	}
+	int ok1 = (fscanf(f1, "%llu", &r1) == 1 && fscanf(f2, "%llu", &t1) == 1);
+	fclose(f1);
+	fclose(f2);
+	if (!ok1)
+		return 0.0;
+
+	usleep(500000);
+
+	f1 = fopen(p1, "r");
+	f2 = fopen(p2, "r");
+	if (!f1 || !f2) {
+		if (f1) fclose(f1);
+		if (f2) fclose(f2);
+		return 0.0;
+	}
+	int ok2 = (fscanf(f1, "%llu", &r2) == 1 && fscanf(f2, "%llu", &t2) == 1);
+	fclose(f1);
+	fclose(f2);
+	if (!ok2)
+		return 0.0;
+
+	unsigned long long d = ((r2 >= r1) ? (r2 - r1) : 0) + ((t2 >= t1) ? (t2 - t1) : 0);
+	return ((double)d * 8.0) / (0.5 * 1000000.0);
+}
+
+static bool is_2g_chan_allowed(int ch)
+{
+	int idx = -1;
+	for (int i = 0; i < CH24_COUNT; i++) {
+		if (k_ch24[i] == ch) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0)
+		return false;
+	if (g_hw_avail_loaded && !g_hw_avail_2g[idx])
+		return false;
+
+	if (strcmp(g_mode_2g, "classic_1611") == 0)
+		return (ch == 1 || ch == 6 || ch == 11);
+	if (strcmp(g_mode_2g, "eu_15913") == 0)
+		return (ch == 1 || ch == 5 || ch == 9 || ch == 13);
+	if (strcmp(g_mode_2g, "smart_13") == 0)
+		return (ch >= 1 && ch <= 13);
+	/* default: smart_11 */
+	return (ch >= 1 && ch <= 11);
+}
+
 static bool is_5g_chan_allowed(int ch, int cur_bw, const char *country)
 {
-	bool is_us = (strcmp(country, "US") == 0);
-	if (cur_bw >= 160) {
-		/* Hard-lock 160 MHz to prevent ever downgrading to 80 MHz */
-		if (is_us)
-			return (ch >= 149 && ch <= 177); /* US UNII-3/4 non-DFS 160 MHz block */
-		return (ch >= 36 && ch <= 48);           /* Non-US (e.g. CN) 160 MHz block */
+	int idx = -1;
+	for (int i = 0; i < CH5_COUNT; i++) {
+		if (k_ch5[i] == ch) {
+			idx = i;
+			break;
+		}
 	}
-	if (!is_us && ch > 165)
-		return false; /* UNII-4 (169-177) is US-specific */
-	return true;
+	if (idx < 0)
+		return false;
+	if (g_hw_avail_loaded && !g_hw_avail_5g[idx])
+		return false;
+
+	bool is_us_u4 = (strcmp(country, "US") == 0) && g_has_unii4;
+	bool is_160 = (cur_bw >= 160);
+
+	/* Channels 132-144 cannot form a 160 MHz block; prevent accidental downgrade */
+	if (is_160 && ch >= 132 && ch <= 144)
+		return false;
+
+	if (strcmp(g_mode_5g, "cn_compat_160") == 0) {
+		return (ch >= 36 && ch <= 64);
+	}
+	if (strcmp(g_mode_5g, "dual_160_mobile") == 0) {
+		return ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 128));
+	}
+	if (strcmp(g_mode_5g, "dual_160_no_unii2c") == 0) {
+		if (is_160) {
+			if (is_us_u4)
+				return ((ch >= 36 && ch <= 64) || (ch >= 149 && ch <= 165));
+			return (ch >= 36 && ch <= 64);
+		}
+		return ((ch >= 36 && ch <= 64) || (ch >= 149 && ch <= 165));
+	}
+	if (strcmp(g_mode_5g, "ultra_compat") == 0) {
+		if (is_160) {
+			if (is_us_u4)
+				return (ch >= 149 && ch <= 161);
+			return (ch >= 36 && ch <= 48);
+		}
+		return ((ch >= 36 && ch <= 48) || (ch >= 149 && ch <= 161));
+	}
+	if (strcmp(g_mode_5g, "full_28_unlock") == 0) {
+		if (is_160) {
+			if (is_us_u4)
+				return ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 128) || (ch >= 149 && ch <= 177));
+			return ((ch >= 36 && ch <= 64) || (ch >= 100 && ch <= 128));
+		}
+		return true;
+	}
+
+	/* Default: unii4_zero_dfs (149-177 primary 149-165, 0s DFS in US; fallback 36-48 if no UNII-4) */
+	if (ch > 165)
+		return false;
+	if (is_160) {
+		if (is_us_u4)
+			return (ch >= 149 && ch <= 165);
+		return (ch >= 36 && ch <= 48);
+	}
+	return ((ch >= 36 && ch <= 48) || (ch >= 149 && ch <= 165));
 }
 
 static void handle_sig(int sig)
@@ -240,11 +500,11 @@ static void init_radio(struct radio_state *r, bool is_5g)
 	r->cand_count = is_5g ? CH5_COUNT : CH24_COUNT;
 	r->cands = is_5g ? k_ch5 : k_ch24;
 	r->noise_dbm = -95;
-	snprintf(r->last_action, sizeof(r->last_action), "等待首次频谱评估");
+	snprintf(r->last_action, sizeof(r->last_action), "开机静默保护中，等待终端重连与 NTP 校时");
 	for (int c = 0; c < NUM_CONTEXTS; c++) {
 		for (int i = 0; i < r->cand_count; i++) {
-			r->bandit[c][i].alpha = 2.0;
-			r->bandit[c][i].beta = 2.0;
+			r->bandit[c][i].alpha = PRIOR_STRENGTH;
+			r->bandit[c][i].beta = PRIOR_STRENGTH;
 		}
 	}
 }
@@ -258,7 +518,7 @@ static void load_bandit_state(void)
 	int ctx, idx;
 	double a, b;
 	while (fscanf(fp, "%7s %d %d %lf %lf", band, &ctx, &idx, &a, &b) == 5) {
-		if (ctx < 0 || ctx >= NUM_CONTEXTS || idx < 0 || idx >= 16)
+		if (ctx < 0 || ctx >= NUM_CONTEXTS || idx < 0 || idx >= MAX_CANDS)
 			continue;
 		if (a < 0.2 || b < 0.2 || a > 500.0 || b > 500.0)
 			continue;
@@ -397,13 +657,89 @@ static void collect_survey_and_stations(struct radio_state *r)
 	}
 }
 
+static void touch_scan_lock(void)
+{
+	double up = get_uptime_sec();
+	FILE *fp = fopen(SCAN_LOCK_PATH, "w");
+	if (fp) {
+		fprintf(fp, "%lld\n", (long long)up);
+		fclose(fp);
+	}
+}
+
 static int scan_neighbors(struct radio_state *r, struct neighbor_bss *out, int max_n)
 {
-	char cmd[160];
-	/* Passive AP-force scan (zero active probe flood) with fallback to cached scan dump */
-	snprintf(cmd, sizeof(cmd),
-		 "(iw dev %s scan ap-force passive 2>/dev/null || iw dev %s scan dump 2>/dev/null)",
-		 r->iface, r->iface);
+	time_t now = time(NULL);
+	int refresh_sec = g_auto_switch ? SCAN_REFRESH_AUTO_SEC : SCAN_REFRESH_MONITOR_SEC;
+	bool severe_congestion = (r->busy_pct >= 55.0 || r->retry_pct >= 18.0);
+	bool due_for_refresh = (r->last_active_scan_ts == 0) ||
+			       ((now - r->last_active_scan_ts) >= refresh_sec) ||
+			       severe_congestion;
+	bool do_active_scan = false;
+
+	if (g_force_eval || g_force_apply) {
+		do_active_scan = true;
+		snprintf(r->scan_mode, sizeof(r->scan_mode), "manual-targeted");
+	} else if (due_for_refresh) {
+		if (g_game_guard && g_bus_rt_flows > 0) {
+			/* Never do off-channel scan during active gaming/VoIP realtime flows */
+			snprintf(r->scan_mode, sizeof(r->scan_mode), "cached-game-guard");
+		} else if (!severe_congestion && measure_iface_mbps(r->iface) >= SCAN_TRAFFIC_GUARD_MBPS) {
+			/* Defer off-channel scan while clients are actively streaming/downloading */
+			snprintf(r->scan_mode, sizeof(r->scan_mode), "cached-traffic-guard");
+		} else {
+			do_active_scan = true;
+			snprintf(r->scan_mode, sizeof(r->scan_mode),
+				 severe_congestion ? "emergency-targeted" : "idle-targeted");
+		}
+	} else {
+		snprintf(r->scan_mode, sizeof(r->scan_mode), "cached-zero-disrupt");
+	}
+
+	char cmd[512];
+	if (do_active_scan) {
+		/* Build targeted frequency list restricted to allowed strategy channels (+ current freq)
+		 * to cut off-channel dwell time by 60-75% compared to a blind full-band scan. */
+		char freqs[256] = "";
+		size_t flen = 0;
+		bool cur_added = false;
+		for (int i = 0; i < r->cand_count; i++) {
+			int c = r->cands[i];
+			bool ok = r->is_5g ?
+				is_5g_chan_allowed(c, r->cur_bw, g_reg_country) :
+				is_2g_chan_allowed(c);
+			if (!ok && c != r->cur_ch)
+				continue;
+			int f = ch_to_freq(c);
+			if (f <= 0)
+				continue;
+			if (f == r->cur_freq)
+				cur_added = true;
+			int w = snprintf(freqs + flen, sizeof(freqs) - flen, "%s%d", flen ? " " : "", f);
+			if (w > 0 && flen + (size_t)w < sizeof(freqs))
+				flen += (size_t)w;
+		}
+		if (!cur_added && r->cur_freq > 0 && flen + 8 < sizeof(freqs))
+			snprintf(freqs + flen, sizeof(freqs) - flen, "%s%d", flen ? " " : "", r->cur_freq);
+
+		touch_scan_lock();
+		if (flen > 0) {
+			snprintf(cmd, sizeof(cmd),
+				 "(iw dev %s scan freq %s ap-force passive 2>/dev/null || "
+				 "iw dev %s scan dump 2>/dev/null)",
+				 r->iface, freqs, r->iface);
+		} else {
+			snprintf(cmd, sizeof(cmd),
+				 "(iw dev %s scan ap-force passive 2>/dev/null || "
+				 "iw dev %s scan dump 2>/dev/null)",
+				 r->iface, r->iface);
+		}
+		r->last_active_scan_ts = now;
+	} else {
+		/* Zero-airtime cached neighbor table read (0ms off-channel interruption) */
+		snprintf(cmd, sizeof(cmd), "iw dev %s scan dump 2>/dev/null", r->iface);
+	}
+
 	FILE *fp = popen(cmd, "r");
 	if (!fp)
 		return 0;
@@ -454,6 +790,8 @@ static int scan_neighbors(struct radio_state *r, struct neighbor_bss *out, int m
 			out[n++] = cur;
 	}
 	pclose(fp);
+	if (do_active_scan)
+		touch_scan_lock();
 	return n;
 }
 
@@ -478,18 +816,44 @@ static double spectral_overlap_24g(int cand_ch, int cand_bw, const struct neighb
 	return ov;
 }
 
+static int center_ch_5g(int ch, int bw)
+{
+	if (bw >= 160) {
+		if (ch >= 36 && ch <= 64) return 50;
+		if (ch >= 100 && ch <= 128) return 114;
+		if (ch >= 149 && ch <= 177) return 163;
+	} else if (bw >= 80) {
+		if (ch <= 48) return 42;
+		if (ch <= 64) return 58;
+		if (ch <= 112) return 106;
+		if (ch <= 128) return 122;
+		if (ch <= 144) return 138;
+		if (ch <= 161) return 155;
+		return 171;
+	} else if (bw >= 40) {
+		if (ch <= 40) return 38;
+		if (ch <= 48) return 46;
+		if (ch <= 56) return 54;
+		if (ch <= 64) return 62;
+		if (ch <= 104) return 102;
+		if (ch <= 112) return 110;
+		if (ch <= 120) return 118;
+		if (ch <= 128) return 126;
+		if (ch <= 136) return 134;
+		if (ch <= 144) return 142;
+		if (ch <= 153) return 151;
+		if (ch <= 161) return 159;
+		if (ch <= 169) return 167;
+		return 175;
+	}
+	return ch;
+}
+
 static double spectral_overlap_5g(int cand_ch, int cand_bw, const struct neighbor_bss *b)
 {
 	/* Compute 20 MHz channel span [lo, hi] for candidate and neighbor */
 	int cand_half = (cand_bw >= 160) ? 14 : (cand_bw >= 80 ? 6 : (cand_bw >= 40 ? 2 : 0));
-	int cand_center = cand_ch;
-	if (cand_bw >= 160 && cand_ch >= 149 && cand_ch <= 177)
-		cand_center = 163;
-	else if (cand_bw >= 80) {
-		if (cand_ch <= 48) cand_center = 42;
-		else if (cand_ch <= 161) cand_center = 155;
-		else cand_center = 171;
-	}
+	int cand_center = center_ch_5g(cand_ch, cand_bw);
 	int c_lo = cand_center - cand_half;
 	int c_hi = cand_center + cand_half;
 
@@ -526,15 +890,9 @@ static void apply_csa_switch(struct radio_state *r, int target_ch)
 			return;
 		}
 		int bw = r->cur_bw;
-		int cf1 = freq;
-		if (bw >= 160) {
-			/* Strictly preserve 160 MHz: US 149-177 -> 5815 MHz (0s DFS); non-US 36-48 -> 5250 MHz */
-			cf1 = (target_ch >= 149) ? 5815 : 5250;
-		} else if (bw >= 80) {
-			if (target_ch <= 48) cf1 = 5210;
-			else if (target_ch <= 161) cf1 = 5775;
-			else cf1 = 5855;
-		}
+		int cf1 = ch_to_freq(center_ch_5g(target_ch, bw));
+		if (cf1 <= 0)
+			cf1 = freq;
 		snprintf(cmd, sizeof(cmd),
 			 "ubus call hostapd.%s switch_chan '{\"freq\":%d,\"bcn_count\":5,"
 			 "\"bandwidth\":%d,\"center_freq1\":%d,\"ht\":true,\"vht\":true,\"he\":true}' >/dev/null 2>&1",
@@ -548,11 +906,39 @@ static void apply_csa_switch(struct radio_state *r, int target_ch)
 			 r->iface, freq, bw, sec_off);
 	}
 
+	/* Coordinated Pre-CSA queue drain handshake with ping-guard via shared bus */
+	bool bus_drain = false;
+	if (g_bus) {
+		uint64_t now_m = ai_bus_now_ms();
+		uint64_t pg_hb = atomic_load(&g_bus->ping_guard_hb_ms);
+		if (pg_hb > 0 && now_m >= pg_hb && (now_m - pg_hb) <= 3000ULL) {
+			bus_drain = true;
+			atomic_store(&g_bus->csa_band, r->is_5g ? 1U : 0U);
+			atomic_store(&g_bus->csa_target_ch, (uint32_t)target_ch);
+			atomic_store(&g_bus->csa_phase, AI_CSA_PRE_DRAIN);
+			usleep(300000); /* 300ms Pre-CSA NSS hardware queue pre-drain */
+		}
+		atomic_store(&g_bus->csa_phase, AI_CSA_SWITCHING);
+	}
+
+	touch_scan_lock();
 	int rc = system(cmd);
+	touch_scan_lock();
+
+	if (g_bus) {
+		if (bus_drain) {
+			usleep(400000);
+			atomic_store(&g_bus->csa_phase, AI_CSA_POST_RESET);
+		} else {
+			atomic_store(&g_bus->csa_phase, AI_CSA_IDLE);
+		}
+	}
+
 	if (rc == 0) {
 		r->last_switch_ts = time(NULL);
 		snprintf(r->last_action, sizeof(r->last_action),
-			 "已通过 CSA 无感切换至信道 %d", target_ch);
+			 "已通过%s CSA 无感切换至信道 %d",
+			 bus_drain ? "预排空+" : "", target_ch);
 	} else {
 		snprintf(r->last_action, sizeof(r->last_action),
 			 "推荐信道 %d (CSA 未执行，可手动应用)", target_ch);
@@ -602,8 +988,10 @@ static void evaluate_radio(struct radio_state *r, int ctx, bool allow_apply)
 		}
 	}
 
-	if (cur_idx >= 0) {
-		/* Reward in [0,1]: combines hardware channel idle ratio + TX success ratio */
+	if (cur_idx >= 0 && g_ntp_synced) {
+		/* Reward in [0,1]: combines hardware channel idle ratio + TX success ratio.
+		 * Only update contextual bandit after NTP is synced so boot-clock timestamps
+		 * never pollute evening/night context tables. */
 		double idle_q = 1.0 - (r->busy_pct / 100.0);
 		double tx_q   = 1.0 - fmin(1.0, r->retry_pct / 45.0);
 		if (idle_q < 0.0) idle_q = 0.0;
@@ -618,24 +1006,57 @@ static void evaluate_radio(struct radio_state *r, int ctx, bool allow_apply)
 		if (arm->beta < 1.0)  arm->beta = 1.0;
 	}
 
-	/* 3. Contextual Thompson Sampling modulated by Spectral Overlap Prior (zero-trial!) */
+	/* 3. Contextual Thompson Sampling modulated by Spectral Overlap Prior (cold-start safe!)
+	 * Measure real context observations: on cold start (no observations yet), use deterministic
+	 * physics prior + posterior mean (zero random jitter) so a clean CH 1 is never beaten by CH 3. */
+	double total_obs = 0.0;
+	for (int i = 0; i < r->cand_count; i++) {
+		double d = (r->bandit[ctx][i].alpha + r->bandit[ctx][i].beta) - (2.0 * PRIOR_STRENGTH);
+		if (d > 0.0)
+			total_obs += d;
+	}
+	double w_ts = 0.0;
+	if (g_ntp_synced && total_obs >= 2.0) {
+		w_ts = fmin(0.25, (total_obs - 1.0) * 0.03);
+	}
+
 	int best_i = -1;
 	double best_s = -1.0;
 
 	for (int i = 0; i < r->cand_count; i++) {
-		/* Combine learned contextual Beta posterior with live overlap prior */
-		double a_eff = r->bandit[ctx][i].alpha + 3.0 * r->prior_quality[i];
-		double b_eff = r->bandit[ctx][i].beta  + 3.0 * (1.0 - r->prior_quality[i]);
+		/* Combine learned contextual Beta posterior with strong live spectral-overlap prior */
+		double a_eff = r->bandit[ctx][i].alpha + 6.0 * r->prior_quality[i];
+		double b_eff = r->bandit[ctx][i].beta  + 6.0 * (1.0 - r->prior_quality[i]);
 		r->ts_mean[i] = a_eff / (a_eff + b_eff);
 
-		double theta = sample_beta(a_eff, b_eff);
-		/* Blend 55% live spectral-overlap physics + 45% contextual Thompson sample */
-		double score = 0.55 * r->prior_quality[i] + 0.45 * theta;
+		double theta = (w_ts > 0.0) ? sample_beta(a_eff, b_eff) : r->ts_mean[i];
+		/* Physics-anchored score: 75%+ deterministic spectral overlap + bounded contextual TS */
+		double score = (1.0 - w_ts) * (0.75 * r->prior_quality[i] + 0.25 * r->ts_mean[i]) + w_ts * theta;
+		/* Multi-AP Exact Potential Game penalty published by ap-coopd via shared bus */
+		double coop_pen = 0.0;
+		if (read_bus_coop_penalty(r->is_5g, i, &coop_pen) && coop_pen > 0.0) {
+			score -= 0.35 * coop_pen;
+			if (score < 0.0) score = 0.0;
+		}
+		/* Client compatibility bias: prefer primary beacon on 149-161 over 165-177 when equally clean,
+		 * and prefer 36-48 over 52-64 when 36-64 is enabled, so all devices discover SSID fastest. */
+		if (r->is_5g && r->cands[i] >= 165 && r->cands[i] <= 177) {
+			score -= 0.05;
+			if (score < 0.0) score = 0.0;
+		} else if (r->is_5g && r->cands[i] >= 52 && r->cands[i] <= 64) {
+			score -= 0.04;
+			if (score < 0.0) score = 0.0;
+		}
 		r->combined_score[i] = score;
 
-		/* Enforce strict 160 MHz / regional channel hard-lock on 5 GHz */
-		if (r->is_5g && !is_5g_chan_allowed(r->cands[i], r->cur_bw, g_reg_country))
-			continue;
+		/* Enforce selected 2.4G / 5G strategy mode + hardware regulatory availability */
+		if (r->is_5g) {
+			if (!is_5g_chan_allowed(r->cands[i], r->cur_bw, g_reg_country))
+				continue;
+		} else {
+			if (!is_2g_chan_allowed(r->cands[i]))
+				continue;
+		}
 
 		if (score > best_s) {
 			best_s = score;
@@ -644,6 +1065,19 @@ static void evaluate_radio(struct radio_state *r, int ctx, bool allow_apply)
 	}
 	if (best_i < 0)
 		best_i = (cur_idx >= 0) ? cur_idx : 0;
+
+	/* Clean-channel lock: if current allowed channel is already very clean & not colliding with peer AP */
+	double cur_coop_pen = 0.0;
+	if (cur_idx >= 0)
+		read_bus_coop_penalty(r->is_5g, cur_idx, &cur_coop_pen);
+	if (cur_idx >= 0 &&
+	    (r->is_5g ? is_5g_chan_allowed(r->cands[cur_idx], r->cur_bw, g_reg_country)
+		      : is_2g_chan_allowed(r->cands[cur_idx])) &&
+	    cur_coop_pen < 0.50 &&
+	    r->prior_quality[cur_idx] >= 0.90 &&
+	    r->busy_pct < 25.0 && r->retry_pct < 15.0) {
+		best_i = cur_idx;
+	}
 
 	r->best_ch = r->cands[best_i];
 	r->best_score = r->combined_score[best_i];
@@ -657,6 +1091,33 @@ static void evaluate_radio(struct radio_state *r, int ctx, bool allow_apply)
 		snprintf(r->last_action, sizeof(r->last_action),
 			 "当前信道 %d 已是本时段最净信道", r->cur_ch);
 	} else if (allow_apply && (g_force_apply || (gain >= g_min_gain && cooled))) {
+		if (!g_force_apply) {
+			/* Hard constraint 1: Game/VoIP active via shared bus */
+			if (g_game_guard && g_bus_rt_flows > 0) {
+				g_game_locked_now = true;
+				snprintf(r->last_action, sizeof(r->last_action),
+					 "电竞/语音活跃(%u条流)，禁切保护中(候选 %d)",
+					 g_bus_rt_flows, r->best_ch);
+				return;
+			}
+			/* Hard constraint 2: 2.4G IoT daytime protection window (03:00-05:00 only) */
+			if (is_2g_iot_daytime_locked(r)) {
+				g_iot_locked_2g_now = true;
+				snprintf(r->last_action, sizeof(r->last_action),
+					 "2.4G 白天 IoT 防掉线锁(凌晨03-05切，候选 %d)", r->best_ch);
+				return;
+			}
+			/* Hard constraint 3: Active high-throughput traffic guard */
+			if (g_traffic_guard_mbps > 0.0) {
+				double live_mbps = measure_iface_mbps(r->iface);
+				if (live_mbps >= g_traffic_guard_mbps) {
+					snprintf(r->last_action, sizeof(r->last_action),
+						 "业务保护中(%.1f Mbps)，暂缓切换至信道 %d",
+						 live_mbps, r->best_ch);
+					return;
+				}
+			}
+		}
 		apply_csa_switch(r, r->best_ch);
 		save_bandit_state(true);
 	} else if (!allow_apply) {
@@ -686,12 +1147,15 @@ static void write_radio_json(FILE *fp, const char *name, const struct radio_stat
 		"    \"cur_score\": %.3f,\n"
 		"    \"best_score\": %.3f,\n"
 		"    \"last_switch_ts\": %lld,\n"
+		"    \"scan_mode\": \"%s\",\n"
 		"    \"last_action\": \"%s\",\n"
 		"    \"channels\": [\n",
 		name, r->present ? "true" : "false", r->iface,
 		r->cur_ch, r->cur_bw, r->busy_pct, r->retry_pct, r->noise_dbm,
 		r->neighbor_count, r->best_ch, r->cur_score, r->best_score,
-		(long long)r->last_switch_ts, r->last_action);
+		(long long)r->last_switch_ts,
+		r->scan_mode[0] ? r->scan_mode : "init",
+		r->last_action);
 
 	for (int i = 0; i < r->cand_count; i++) {
 		fprintf(fp,
@@ -714,15 +1178,34 @@ static void write_status_json(int ctx)
 	fprintf(fp,
 		"{\n"
 		"  \"running\": true,\n"
-		"  \"version\": \"v2\",\n"
+		"  \"version\": \"v3-hmpc\",\n"
+		"  \"bus_connected\": %s,\n"
+		"  \"game_guard\": %s,\n"
+		"  \"iot_night_only\": %s,\n"
+		"  \"game_locked\": %s,\n"
+		"  \"iot_locked_2g\": %s,\n"
+		"  \"bus_rt_flows\": %u,\n"
 		"  \"timestamp\": %lld,\n"
 		"  \"context_id\": %d,\n"
 		"  \"context_name\": \"%s\",\n"
+		"  \"ntp_synced\": %s,\n"
 		"  \"reg_country\": \"%s\",\n"
+		"  \"unii4_160\": %s,\n"
+		"  \"mode_2g\": \"%s\",\n"
+		"  \"mode_5g\": \"%s\",\n"
 		"  \"auto_switch\": %s,\n"
 		"  \"eval_interval\": %d,\n"
 		"  \"cooldown\": %d,\n",
-		(long long)time(NULL), ctx, context_name(ctx), g_reg_country,
+		g_bus ? "true" : "false",
+		g_game_guard ? "true" : "false",
+		g_iot_night_only ? "true" : "false",
+		g_game_locked_now ? "true" : "false",
+		g_iot_locked_2g_now ? "true" : "false",
+		g_bus_rt_flows,
+		(long long)time(NULL), ctx, g_ntp_synced ? context_name(ctx) : "等待 NTP 对时",
+		g_ntp_synced ? "true" : "false", g_reg_country,
+		g_has_unii4 ? "true" : "false",
+		g_mode_2g, g_mode_5g,
 		g_auto_switch ? "true" : "false",
 		g_eval_interval, g_switch_cooldown);
 
@@ -736,13 +1219,18 @@ static void write_status_json(int ctx)
 int main(int argc, char **argv)
 {
 	int opt;
-	while ((opt = getopt(argc, argv, "i:c:g:a:b:s:p:")) != -1) {
+	while ((opt = getopt(argc, argv, "i:c:g:a:b:t:G:N:2:5:s:p:")) != -1) {
 		switch (opt) {
 		case 'i': g_eval_interval = atoi(optarg); break;
 		case 'c': g_switch_cooldown = atoi(optarg); break;
 		case 'g': g_min_gain = atof(optarg); break;
 		case 'a': g_auto_switch = (atoi(optarg) != 0); break;
 		case 'b': g_band_mode = atoi(optarg); break;
+		case 't': g_traffic_guard_mbps = atof(optarg); break;
+		case 'G': g_game_guard = (atoi(optarg) != 0); break;
+		case 'N': g_iot_night_only = (atoi(optarg) != 0); break;
+		case '2': snprintf(g_mode_2g, sizeof(g_mode_2g), "%s", optarg); break;
+		case '5': snprintf(g_mode_5g, sizeof(g_mode_5g), "%s", optarg); break;
 		case 's': snprintf(g_status_path, sizeof(g_status_path), "%s", optarg); break;
 		case 'p': snprintf(g_state_path, sizeof(g_state_path), "%s", optarg); break;
 		default: break;
@@ -761,34 +1249,73 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	mkdir("/var/run/ai-guard", 0755);
+	g_bus = ai_guard_bus_open();
 	init_radio(&g_r24, false);
 	init_radio(&g_r5, true);
 	load_bandit_state();
 
 	time_t last_eval = 0;
+	bool initial_status_written = false;
 
 	while (g_running) {
 		time_t now = time(NULL);
+		double up = get_uptime_sec();
+		g_ntp_synced = check_ntp_synced();
+
+		/* Boot grace: wait >=120s (and up to 180s for NTP sync) before first auto scan
+		 * so newly booting Wi-Fi clients are never disturbed by an off-channel scan. */
+		bool boot_waiting = (last_eval == 0 && !g_force_eval) &&
+				    (up < BOOT_GRACE_SEC || (!g_ntp_synced && up < NTP_WAIT_MAX_SEC));
+
+		if (boot_waiting) {
+			if (!initial_status_written) {
+				detect_reg_country();
+				discover_radios();
+				g_has_unii4 = g_r5.present ? detect_unii4_support(g_r5.iface) : false;
+				write_status_json(current_context());
+				initial_status_written = true;
+			}
+			sleep(2);
+			continue;
+		}
+
 		if (last_eval == 0 || (now - last_eval) >= g_eval_interval || g_force_eval) {
 			bool apply_now = g_auto_switch || (g_force_apply != 0);
-			g_force_eval = 0;
 			int ctx = current_context();
 
+			g_bus_rt_flows = read_bus_rt_flows();
+			g_game_locked_now = (g_game_guard && g_bus_rt_flows > 0);
 			detect_reg_country();
 			discover_radios();
+			g_has_unii4 = g_r5.present ? detect_unii4_support(g_r5.iface) : false;
+			g_iot_locked_2g_now = g_r24.present ? is_2g_iot_daytime_locked(&g_r24) : false;
+			if (g_bus) {
+				atomic_store(&g_bus->iot_lock_2g, g_iot_locked_2g_now ? 1U : 0U);
+				atomic_store(&g_bus->wifi_guard_hb_ms, ai_bus_now_ms());
+			}
 			if (g_band_mode & 1)
 				evaluate_radio(&g_r24, ctx, apply_now);
 			if (g_band_mode & 2)
 				evaluate_radio(&g_r5, ctx, apply_now);
 
+			g_force_eval = 0;
 			g_force_apply = 0;
 			write_status_json(ctx);
-			save_bandit_state(false);
+			if (g_ntp_synced)
+				save_bandit_state(false);
 			last_eval = now;
+			initial_status_written = true;
 		}
+		if (g_bus)
+			atomic_store(&g_bus->wifi_guard_hb_ms, ai_bus_now_ms());
 		sleep(1);
 	}
 
+	if (g_bus) {
+		atomic_store(&g_bus->csa_phase, AI_CSA_IDLE);
+		atomic_store(&g_bus->wifi_guard_hb_ms, 0);
+		ai_guard_bus_close(g_bus);
+	}
 	save_bandit_state(true);
 	unlink(g_status_path);
 	return 0;

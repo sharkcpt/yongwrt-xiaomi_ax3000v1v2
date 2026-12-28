@@ -79,11 +79,12 @@ function device_country_code(config) {
 	if (!exists(config, 'country_code'))
 		return;
 
-	if (config.hw_mode != 'a')
-		delete config.ieee80211h;
-	append_vars(config, [ 'country_code', 'country3', 'ieee80211h' ]);
+	/* Disable 802.11h DFS/TPC signaling (regdb already strips all DFS flags) */
+	delete config.ieee80211h;
+	delete config.spectrum_mgmt_required;
+	append_vars(config, [ 'country_code', 'country3' ]);
 	if (config.ieee80211d)
-		append_vars(config, [ 'ieee80211d', 'local_pwr_constraint', 'spectrum_mgmt_required' ]);
+		append_vars(config, [ 'ieee80211d', 'local_pwr_constraint' ]);
 }
 
 
@@ -516,13 +517,11 @@ function generate(config) {
 	/* assoc/thresholds */
 	append_vars(config, [ 'rssi_reject_assoc_rssi', 'rssi_reject_assoc_timeout', 'rssi_ignore_probe_request', 'iface_max_num_sta' ]);
 
-	/* ACS / Radar*/
-	if (!phy_features.radar_background || config.band != '5g')
-		delete config.enable_background_radar;
-	else
-		set_default(config, 'enable_background_radar', false);
+	/* ACS / Radar: keep Zero-Wait background radar & ACS DFS exclusion disabled */
+	delete config.enable_background_radar;
+	delete config.acs_exclude_dfs;
 
-	append_vars(config, [ 'acs_chan_bias', 'acs_exclude_dfs', 'enable_background_radar' ]);
+	append_vars(config, [ 'acs_chan_bias' ]);
 
 	/* TX Power */
 	append_vars(config, [ 'min_tx_power' ]);

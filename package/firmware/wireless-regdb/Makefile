@@ -23,6 +23,7 @@ define Package/wireless-regdb
 endef
 
 define Build/Compile
+	$(STAGING_DIR_HOST)/bin/$(PYTHON) ./files/unlock_regdb.py $(PKG_BUILD_DIR)/db.txt
 	$(STAGING_DIR_HOST)/bin/$(PYTHON) $(PKG_BUILD_DIR)/db2fw.py $(PKG_BUILD_DIR)/regulatory.db $(PKG_BUILD_DIR)/db.txt
 endef
 

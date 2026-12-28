@@ -146,10 +146,11 @@ mac80211_hostapd_setup_base() {
 
 	json_get_vars noscan ht_coex min_tx_power:0 tx_burst vendor_vht
 	json_get_values ht_capab_list ht_capab
-	json_get_values channel_list channels
-
-	[ "$auto_channel" = 0 ] && [ -z "$channel_list" ] && \
+	if [ "$auto_channel" -gt 0 ]; then
+		json_get_values channel_list channels
+	else
 		channel_list="$channel"
+	fi
 
 	[ "$min_tx_power" -gt 0 ] && append base_cfg "min_tx_power=$min_tx_power" "$N"
 

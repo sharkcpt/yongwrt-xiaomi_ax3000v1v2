@@ -26,6 +26,9 @@ FEEDS
 feed=feeds/nss_packages
 git -C "$feed" restore -- qca-nss-drv/Makefile qca-nss-ecm/Makefile qca-nss-clients/Makefile
 git -C "$feed" apply "$PWD/nss/package-config.patch"
+# Mainline Linux 6.12 lacks QSDK's proprietary struct bond_cb; keep kmod-bonding + YT9215S HW LAG
+# coexisting cleanly with qca-nss-ecm by disabling only ECM_INTERFACE_BOND_ENABLE.
+sed -i 's/ECM_INTERFACE_BOND_ENABLE=y/ECM_INTERFACE_BOND_ENABLE=n/g' "$feed/qca-nss-ecm/Makefile"
 for package in qca-nss-drv qca-nss-ecm qca-nss-clients; do
 	cp "nss/patches/$package/"*.patch "$feed/$package/patches/"
 done
@@ -56,6 +59,10 @@ for option in TARGET_qualcommax_ipq50xx_DEVICE_xiaomi_ax3000-v2 \
 		NSS_DRV_WIFIOFFLOAD_ENABLE NSS_DRV_WIFI_EXT_VDEV_ENABLE \
 		NSS_DRV_SHAPER_ENABLE NSS_DRV_IGS_ENABLE \
 		PACKAGE_kmod-qca-nss-drv-qdisc PACKAGE_kmod-qca-nss-drv-igs \
+		PACKAGE_kmod-qca-nss-drv-wifi-meshmgr \
+		PACKAGE_kmod-bonding PACKAGE_kmod-sched-flower \
+		PACKAGE_kmod-sched-act-police PACKAGE_kmod-sched-act-vlan \
+		PACKAGE_kmod-sched-prio PACKAGE_devlink \
 		PACKAGE_sqm-scripts-nss PACKAGE_luci-app-sqm \
 		PACKAGE_kmod-tcp-bbr \
 		PACKAGE_ai-guard PACKAGE_luci-app-ai-guard; do

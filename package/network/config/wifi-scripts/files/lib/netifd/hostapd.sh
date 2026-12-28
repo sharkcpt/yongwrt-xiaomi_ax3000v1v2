@@ -157,7 +157,7 @@ hostapd_prepare_device_config() {
 
 	set_default country_ie 1
 	set_default spectrum_mgmt_required 0
-	set_default doth 1
+	set_default doth 0
 	set_default legacy_rates 0
 	set_default airtime_mode 0
 	set_default cell_density 0
@@ -171,7 +171,7 @@ hostapd_prepare_device_config() {
 			[ -n "$local_pwr_constraint" ] && append base_cfg "local_pwr_constraint=$local_pwr_constraint" "$N"
 			[ "$spectrum_mgmt_required" -gt 0 ] && append base_cfg "spectrum_mgmt_required=$spectrum_mgmt_required" "$N"
 		}
-		[ "$hwmode" = "a" -a "$doth" -gt 0 ] && append base_cfg "ieee80211h=1" "$N"
+		# 802.11h disabled (regdb strips all DFS radar rules)
 	}
 
 	[ -n "$acs_chan_bias" ] && append base_cfg "acs_chan_bias=$acs_chan_bias" "$N"

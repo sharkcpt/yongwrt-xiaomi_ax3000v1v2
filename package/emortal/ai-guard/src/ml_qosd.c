@@ -33,6 +33,9 @@
 #include <unistd.h>
 
 #include "md5.h"
+#include "ai_guard_bus.h"
+
+static struct ai_guard_bus *g_bus = NULL;
 
 #define FLOW_BUCKETS      2048
 #define FLOW_MASK         (FLOW_BUCKETS - 1)
@@ -935,14 +938,28 @@ static void gc_stale_flows(uint64_t t_ms)
 static void write_status_json(void)
 {
 	int active = 0, n_rt = 0, n_int = 0, n_bulk = 0, n_proxy = 0;
+	double rt_mbps_sum = 0.0;
 	for (int i = 0; i < FLOW_BUCKETS; i++) {
 		if (!g_flows[i].in_use)
 			continue;
 		active++;
 		if (g_flows[i].is_proxy_like) n_proxy++;
-		if (g_flows[i].cur_cls == CLS_REALTIME) n_rt++;
-		else if (g_flows[i].cur_cls == CLS_INTERACTIVE) n_int++;
-		else if (g_flows[i].cur_cls == CLS_BULK) n_bulk++;
+		if (g_flows[i].cur_cls == CLS_REALTIME) {
+			n_rt++;
+			rt_mbps_sum += g_flows[i].last_mbps;
+		} else if (g_flows[i].cur_cls == CLS_INTERACTIVE) {
+			n_int++;
+		} else if (g_flows[i].cur_cls == CLS_BULK) {
+			n_bulk++;
+		}
+	}
+
+	uint32_t rt_kbps = (uint32_t)(rt_mbps_sum * 1000.0);
+	if (g_bus) {
+		atomic_store(&g_bus->active_rt_flows, (uint32_t)n_rt);
+		atomic_store(&g_bus->rt_bandwidth_kbps, rt_kbps);
+		atomic_store(&g_bus->active_bulk_flows, (uint32_t)n_bulk);
+		atomic_store(&g_bus->ml_qosd_hb_ms, ai_bus_now_ms());
 	}
 
 	char tmp_path[280];
@@ -954,7 +971,8 @@ static void write_status_json(void)
 	fprintf(fp,
 		"{\n"
 		"  \"running\": true,\n"
-		"  \"version\": \"v2\",\n"
+		"  \"version\": \"v3-hmpc\",\n"
+		"  \"bus_connected\": %s,\n"
 		"  \"timestamp\": %lld,\n"
 		"  \"lan_iface\": \"%s\",\n"
 		"  \"window_sec\": %d,\n"
@@ -962,15 +980,17 @@ static void write_status_json(void)
 		"  \"game_pkt_bytes\": %.0f,\n"
 		"  \"active_flows\": %d,\n"
 		"  \"proxy_flows\": %d,\n"
+		"  \"rt_bandwidth_kbps\": %u,\n"
 		"  \"classes\": {\"realtime\": %d, \"interactive\": %d, \"bulk\": %d},\n"
 		"  \"ja3_parsed\": %llu,\n"
 		"  \"ja3_matched\": %llu,\n"
 		"  \"reclassified\": %llu,\n"
 		"  \"marks_updated\": %llu,\n"
 		"  \"recent\": [\n",
+		g_bus ? "true" : "false",
 		(long long)time(NULL),
 		g_lan_iface, g_window_sec, g_bulk_mbps, g_game_pkt_bytes,
-		active, n_proxy, n_rt, n_int, n_bulk,
+		active, n_proxy, rt_kbps, n_rt, n_int, n_bulk,
 		(unsigned long long)g_total_ja3_parsed,
 		(unsigned long long)g_total_ja3_matched,
 		(unsigned long long)g_total_reclassified,
@@ -1013,6 +1033,7 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	mkdir("/var/run/ai-guard", 0755);
+	g_bus = ai_guard_bus_open();
 	load_ja3_rules();
 
 	int pkt_fd = open_ja3_packet_socket(g_lan_iface);
@@ -1056,6 +1077,13 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (g_bus) {
+		atomic_store(&g_bus->active_rt_flows, 0);
+		atomic_store(&g_bus->rt_bandwidth_kbps, 0);
+		atomic_store(&g_bus->active_bulk_flows, 0);
+		atomic_store(&g_bus->ml_qosd_hb_ms, 0);
+		ai_guard_bus_close(g_bus);
+	}
 	if (pkt_fd >= 0) close(pkt_fd);
 	if (ct_fd >= 0) close(ct_fd);
 	unlink(g_status_path);

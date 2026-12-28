@@ -14,4 +14,19 @@ set firewall.@defaults[0].flow_offloading_hw='0'
 commit firewall
 EOF
 
+configure_wifi_dfs_defaults() {
+	local sec="$1"
+	local band
+	config_get band "$sec" band
+	[ "$band" = "5g" ] || return 0
+	# Disable 802.11h, Zero-Wait background radar, and ACS DFS exclusion (regdb has all DFS flags stripped).
+	uci -q set "wireless.${sec}.doth=0"
+	uci -q set "wireless.${sec}.acs_exclude_dfs=0"
+	uci -q set "wireless.${sec}.background_radar=0"
+}
+
+config_load wireless
+config_foreach configure_wifi_dfs_defaults wifi-device
+uci -q commit wireless
+
 exit 0

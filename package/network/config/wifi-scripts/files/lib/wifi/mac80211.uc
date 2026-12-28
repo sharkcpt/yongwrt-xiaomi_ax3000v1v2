@@ -97,10 +97,14 @@ for (let phy_name, phy in board.wlan) {
 			id += `\nset ${s}.radio='${radio.index}'`;
 
 		let extra_radio_opts = "";
-		if (band_name == '2g')
+		if (band_name == '2g') {
 			extra_radio_opts += `set ${s}.noscan='1'\n`;
-		else if (band_name == '5g')
-			extra_radio_opts += `set ${s}.acs_exclude_dfs='1'\n`;
+			extra_radio_opts += `add_list ${s}.channels='1-11'\n`;
+		} else if (band_name == '5g') {
+			extra_radio_opts += `set ${s}.doth='0'\n`;
+			extra_radio_opts += `set ${s}.acs_exclude_dfs='0'\n`;
+			extra_radio_opts += `set ${s}.background_radar='0'\n`;
+		}
 
 		print(`set ${s}=wifi-device
 set ${s}.type='mac80211'
